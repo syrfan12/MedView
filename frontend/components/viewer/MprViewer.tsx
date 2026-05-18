@@ -4,6 +4,8 @@ import { ChangeEvent, useCallback, useEffect, useRef, useState, type MouseEvent,
 import { getVolumeMeta, getVolumeVoxels } from "@/lib/api/client";
 import { VolumeMeta } from "@/types/volume";
 
+type TypedVoxelArray = Int8Array | Uint8Array | Int16Array | Uint16Array | Int32Array | Float32Array | Float64Array;
+
 // ─── Typed array helper ────────────────────────────────────────────────────────
 
 function toTypedArray(buf: ArrayBuffer, dtype: string) {
@@ -23,7 +25,7 @@ function toTypedArray(buf: ArrayBuffer, dtype: string) {
 type Orientation = "axial" | "coronal" | "sagittal";
 
 function extractSlice(
-  voxels: ReturnType<typeof toTypedArray>,
+  voxels: TypedVoxelArray,
   dims: [number, number, number],
   orientation: Orientation,
   index: number
@@ -105,7 +107,7 @@ function SliceCard({
 }: {
   title: string;
   orientation: Orientation;
-  voxels: ReturnType<typeof toTypedArray>;
+  voxels: TypedVoxelArray;
   meta: VolumeMeta;
   max: number;
 }) {
@@ -231,13 +233,118 @@ function SliceCard({
   );
 }
 
+function Volume3DCard({ meta, voxels }: { meta: VolumeMeta; voxels: TypedVoxelArray }) {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const [ready, setReady] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!hostRef.current) return;
+
+    let grw: any = null;
+
+    (async () => {
+      try {
+        await import("vtk.js/Sources/Rendering/Profiles/Volume");
+        const [
+          { default: vtkGenericRenderWindow },
+          { default: vtkVolumeMapper },
+          { default: vtkVolume },
+          { default: vtkColorTransferFunction },
+          { default: vtkPiecewiseFunction },
+          { default: vtkDataArray },
+          { default: vtkImageData },
+        ] = await Promise.all([
+          import("vtk.js/Sources/Rendering/Misc/GenericRenderWindow"),
+          import("vtk.js/Sources/Rendering/Core/VolumeMapper"),
+          import("vtk.js/Sources/Rendering/Core/Volume"),
+          import("vtk.js/Sources/Rendering/Core/ColorTransferFunction"),
+          import("vtk.js/Sources/Common/DataModel/PiecewiseFunction"),
+          import("vtk.js/Sources/Common/Core/DataArray"),
+          import("vtk.js/Sources/Common/DataModel/ImageData"),
+        ]);
+
+        if (!hostRef.current) return;
+
+        const imageData = vtkImageData.newInstance();
+        imageData.setDimensions([meta.dimensions[0], meta.dimensions[1], meta.dimensions[2]]);
+        imageData.setSpacing([meta.spacing[0], meta.spacing[1], meta.spacing[2]]);
+        imageData.setOrigin([meta.origin[0], meta.origin[1], meta.origin[2]]);
+
+        const scalars = vtkDataArray.newInstance({
+          name: "Scalars",
+          numberOfComponents: 1,
+          values: voxels,
+        });
+        imageData.getPointData().setScalars(scalars);
+
+        grw = vtkGenericRenderWindow.newInstance({ background: [0.02, 0.02, 0.02] });
+        grw.setContainer(hostRef.current);
+        grw.resize();
+
+        const renderer = grw.getRenderer();
+        const renderWindow = grw.getRenderWindow();
+
+        const mapper = vtkVolumeMapper.newInstance();
+        mapper.setInputData(imageData);
+        mapper.setSampleDistance(1.0);
+
+        const actor = vtkVolume.newInstance();
+        actor.setMapper(mapper);
+
+        const [iMin, iMax] = meta.intensityRange;
+        const color = vtkColorTransferFunction.newInstance();
+        color.addRGBPoint(iMin, 0.0, 0.0, 0.0);
+        color.addRGBPoint(iMax, 1.0, 1.0, 1.0);
+
+        const opacity = vtkPiecewiseFunction.newInstance();
+        opacity.addPoint(iMin, 0.0);
+        opacity.addPoint(iMin + (iMax - iMin) * 0.3, 0.02);
+        opacity.addPoint(iMax, 0.2);
+
+        actor.getProperty().setRGBTransferFunction(0, color);
+        actor.getProperty().setScalarOpacity(0, opacity);
+        actor.getProperty().setInterpolationTypeToLinear();
+        actor.getProperty().setShade(false);
+
+        renderer.addVolume(actor);
+        renderer.resetCamera();
+        renderWindow.render();
+        setReady(true);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "3D viewer failed to initialize");
+      }
+    })();
+
+    return () => {
+      if (grw) grw.delete();
+    };
+  }, [meta, voxels]);
+
+  return (
+    <div className="rounded-lg border border-slate-700 p-3">
+      <div className="mb-2 flex items-center justify-between">
+        <h3 className="text-sm font-medium">3D Volume (Experimental)</h3>
+        <span className="text-xs text-slate-400">Drag = rotate · Wheel = zoom</span>
+      </div>
+      {error ? (
+        <p className="mb-2 text-xs text-red-400">{error}</p>
+      ) : null}
+      {!ready && !error ? (
+        <p className="mb-2 text-xs text-slate-400">Initializing 3D renderer...</p>
+      ) : null}
+      <div ref={hostRef} className="h-80 overflow-hidden rounded bg-black" />
+    </div>
+  );
+}
+
 // ─── MprViewer ────────────────────────────────────────────────────────────────
 
 type Props = { volumeId: string };
 
 export function MprViewer({ volumeId }: Props) {
   const [meta, setMeta] = useState<VolumeMeta | null>(null);
-  const [voxels, setVoxels] = useState<ReturnType<typeof toTypedArray> | null>(null);
+  const [voxels, setVoxels] = useState<TypedVoxelArray | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -278,6 +385,8 @@ export function MprViewer({ volumeId }: Props) {
         <SliceCard title="Coronal (J)"  orientation="coronal"  voxels={voxels} meta={meta} max={Y} />
         <SliceCard title="Sagittal (I)" orientation="sagittal" voxels={voxels} meta={meta} max={X} />
       </div>
+
+      <Volume3DCard meta={meta} voxels={voxels} />
     </div>
   );
 }
